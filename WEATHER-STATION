@@ -1,0 +1,874 @@
+/* STM32F411 IoT Dashboard - ESP32 스타일 웹 인터페이스
+ * ESP01을 AT 명령어로 직접 제어
+ * System Clock: 96MHz
+ * 
+ * 핀 구성:
+ * - LED 제어: PB1 (GPIO Output)
+ * - WiFi ESP01: PA2(TX), PA3(RX) - UART2
+ * - OLED: PB8(SDA), PA8(SCL) - I2C1
+ * - BME280: PB8(SDA), PA8(SCL) - I2C1 (OLED와 공유)
+ * - USB CDC: PA11(DM), PA12(DP) - 디버깅용
+ * 
+ * Clock Configuration:
+ * - SYSCLK: 96MHz
+ * - AHB: 96MHz
+ * - APB1: 48MHz (I2C1, USART2)
+ * - APB2: 96MHz
+ * - USB: 48MHz
+ */
+
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+#include "usart.h"
+#include "i2c.h"
+#include "gpio.h"
+#include "usb_device.h"
+
+/* Third party libraries */
+#include "ssd1306.h"
+#include "bme280.h"
+
+/* USB CDC Debug */
+#include "usbd_cdc_if.h"
+
+/* Private includes ----------------------------------------------------------*/
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <stdbool.h>
+
+/* Debug Configuration */
+#define DEBUG_ENABLE            1
+#define DEBUG_BUFFER_SIZE       512
+#define ESP01_DEBUG_ENABLE      1
+
+/* Debug Levels */
+typedef enum {
+    DEBUG_LEVEL_ERROR = 0,
+    DEBUG_LEVEL_WARN = 1,
+    DEBUG_LEVEL_INFO = 2,
+    DEBUG_LEVEL_DEBUG = 3
+} debug_level_t;
+
+#define DEBUG_CURRENT_LEVEL     DEBUG_LEVEL_INFO
+
+/* Private typedef -----------------------------------------------------------*/
+typedef struct {
+    float temperature;
+    float humidity;
+    float pressure;
+    uint32_t timestamp;
+    bool valid;
+} SensorData_t;
+
+typedef enum {
+    ESP01_STATE_IDLE = 0,
+    ESP01_STATE_CONNECTING,
+    ESP01_STATE_CONNECTED,
+    ESP01_STATE_SERVER_READY,
+    ESP01_STATE_ERROR
+} ESP01_State_t;
+
+/* Private define ------------------------------------------------------------*/
+#define SENSOR_UPDATE_INTERVAL 1000   // 1초
+#define DISPLAY_UPDATE_INTERVAL 2000  // 2초
+#define WIFI_CHECK_INTERVAL 10000     // 10초
+#define LED_PIN GPIO_PIN_1            // PB1
+
+// ESP01 설정
+#define ESP01_BUFFER_SIZE       2048
+#define ESP01_SSID              "WeVO_2.4G"
+#define ESP01_PASSWORD          "WEVO8358"
+#define ESP01_SERVER_PORT       80
+
+/* Private variables ---------------------------------------------------------*/
+// 디버깅 관련
+static char debug_buffer[DEBUG_BUFFER_SIZE];
+static volatile bool usb_cdc_ready = false;
+
+// 센서 데이터
+SensorData_t currentSensorData = {0};
+bool ledState = false;
+
+// 타이밍 변수들
+uint32_t lastSensorUpdate = 0;
+uint32_t lastDisplayUpdate = 0;
+uint32_t lastWiFiCheck = 0;
+
+// ESP01 상태
+ESP01_State_t esp01_state = ESP01_STATE_IDLE;
+bool server_active = false;
+
+// ESP01 수신 버퍼
+char esp01_rx_buffer[ESP01_BUFFER_SIZE];
+volatile uint16_t esp01_rx_index = 0;
+volatile bool esp01_response_received = false;
+
+// HTML 웹페이지 (ESP32 스타일)
+const char* html_page = 
+"<!DOCTYPE HTML><html>"
+"<head>"
+"<meta charset=\"UTF-8\">"
+"<title>STM32 IoT Dashboard</title>"
+"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+"<style>"
+"*{margin:0;padding:0;box-sizing:border-box}"
+"body{font-family:Arial;background:#fafafa;text-align:center;padding-top:80px;width:100%}"
+".container{margin:0 auto;width:90%;max-width:500px}"
+".card{background:#f0f0f0;padding:20px;margin:15px 0;border-radius:10px;"
+"box-shadow:0 2px 5px rgba(0,0,0,0.1);width:100%}"
+".button{background:#4CAF50;border:none;color:white;padding:15px 32px;"
+"text-decoration:none;display:inline-block;font-size:16px;margin:4px 2px;"
+"border-radius:5px;cursor:pointer}"
+"h1{color:#333;margin-bottom:10px;font-size:28px}"
+"h3{color:#666;margin-bottom:30px;font-weight:normal}"
+".data{font-size:24px;color:#0066cc}"
+".status-bar{position:fixed;top:0;left:0;right:0;background:#4CAF50;"
+"color:white;padding:10px;font-size:14px;z-index:1000}"
+".status-bar.offline{background:#f44336}"
+".update-indicator{display:inline-block;width:10px;height:10px;"
+"background:#4CAF50;border-radius:50%;margin-left:10px;"
+"animation:pulse 1s infinite}"
+"@keyframes pulse{0%{opacity:1}50%{opacity:0.5}100%{opacity:1}}"
+"</style>"
+"</head>"
+"<body>"
+"<div id=\"statusBar\" class=\"status-bar\">"
+"<span>Real-time Monitoring</span>"
+"<span class=\"update-indicator\"></span>"
+"<span style=\"float:right\">Last: <span id=\"lastUpdate\">--</span></span>"
+"</div>"
+"<div class=\"container\">"
+"<h1>STM32 Weather Station</h1>"
+"<h3>Real-time Sensor Monitoring</h3>"
+"<div class=\"card\">"
+"<h2>Temperature</h2>"
+"<div class=\"data\" id=\"temperature\">Loading...</div>"
+"</div>"
+"<div class=\"card\">"
+"<h2>Humidity</h2>"
+"<div class=\"data\" id=\"humidity\">Loading...</div>"
+"</div>"
+"<div class=\"card\">"
+"<h2>LED Control</h2>"
+"<button onclick=\"controlLED('on')\" class=\"button\">LED ON</button>"
+"<button onclick=\"controlLED('off')\" class=\"button\" "
+"style=\"background:#f44336\">LED OFF</button>"
+"</div>"
+"</div>"
+"<script>"
+"let updateCount=0,connectionFailed=false,retryCount=0;"
+"async function fetchSensorData(){"
+"try{"
+"const response=await fetch('/sensors');"
+"if(!response.ok)throw new Error('HTTP '+response.status);"
+"const data=await response.json();"
+"connectionFailed=false;retryCount=0;"
+"document.getElementById('temperature').innerHTML=data.temperature+'°C';"
+"document.getElementById('humidity').innerHTML=data.humidity+'%';"
+"document.getElementById('lastUpdate').innerHTML=new Date().toLocaleTimeString();"
+"updateCount++;"
+"const statusBar=document.getElementById('statusBar');"
+"statusBar.className='status-bar';"
+"console.log('Update #'+updateCount);"
+"}catch(error){"
+"connectionFailed=true;retryCount++;"
+"console.error('Update failed:',error);"
+"const statusBar=document.getElementById('statusBar');"
+"statusBar.className='status-bar offline';"
+"statusBar.innerHTML='Connection Error ('+retryCount+') - Retrying...';"
+"if(retryCount>3){"
+"document.getElementById('temperature').innerHTML='Connection Error';"
+"document.getElementById('humidity').innerHTML='Connection Error';}"
+"}}"
+"async function controlLED(state){"
+"try{"
+"const response=await fetch('/led/'+state);"
+"if(!response.ok)throw new Error('HTTP '+response.status);"
+"const result=await response.text();"
+"console.log('LED '+state.toUpperCase()+' - '+result);"
+"const statusBar=document.getElementById('statusBar');"
+"const originalContent=statusBar.innerHTML;"
+"if(state==='on'){"
+"statusBar.innerHTML='LED ON';"
+"statusBar.style.background='#FF9800';"
+"}else{"
+"statusBar.innerHTML='LED OFF';"
+"statusBar.style.background='#9E9E9E';}"
+"setTimeout(()=>{"
+"statusBar.innerHTML=originalContent;"
+"statusBar.style.background='#4CAF50';},2000);"
+"}catch(error){"
+"console.error('LED control failed:',error);"
+"const statusBar=document.getElementById('statusBar');"
+"statusBar.innerHTML='LED 제어 실패';"
+"statusBar.style.background='#f44336';"
+"setTimeout(()=>{statusBar.style.background='#4CAF50';},3000);"
+"}}"
+"function startAutoUpdate(){"
+"setInterval(()=>fetchSensorData(),1000);}"
+"window.onload=function(){"
+"console.log('STM32 IoT Dashboard 시작');"
+"fetchSensorData();startAutoUpdate();};"
+"</script>"
+"</body></html>";
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_I2C1_Init(void);
+static void MX_USART2_UART_Init(void);
+static void MX_USB_DEVICE_Init(void);
+
+// 디버깅 함수들
+void Debug_Init(void);
+void Debug_Printf(debug_level_t level, const char* format, ...);
+
+// 메인 루프 함수들
+void UpdateSensors(void);
+void UpdateDisplay(void);
+void CheckWiFi(void);
+void ProcessWebRequests(void);
+
+// 센서 및 LED 함수들
+bool ReadBME280(SensorData_t *data);
+void SetLED(bool state);
+
+// ESP01 WiFi 함수들
+bool ESP01_Init(void);
+bool ESP01_ConnectWiFi(const char* ssid, const char* password);
+bool ESP01_StartServer(uint16_t port);
+bool ESP01_SendResponse(uint8_t link_id, const char* response);
+void ESP01_Process(void);
+ESP01_State_t ESP01_GetState(void);
+
+// ESP01 내부 함수들
+static bool ESP01_SendCommand(const char* cmd, const char* expected, uint32_t timeout);
+static bool ESP01_WaitForResponse(const char* expected, uint32_t timeout);
+static void ESP01_ClearBuffer(void);
+
+// OLED 디스플레이 함수들
+void DisplaySensorData(void);
+void DisplayInitScreen(void);
+
+// 유틸리티 함수들
+uint32_t GetTick(void);
+void Error_Handler(void);
+
+/* Debug Macros */
+#if DEBUG_ENABLE
+    #define DEBUG_ERROR(...)    Debug_Printf(DEBUG_LEVEL_ERROR, __VA_ARGS__)
+    #define DEBUG_WARN(...)     Debug_Printf(DEBUG_LEVEL_WARN, __VA_ARGS__)
+    #define DEBUG_INFO(...)     Debug_Printf(DEBUG_LEVEL_INFO, __VA_ARGS__)
+    #define DEBUG_LOG(...)      Debug_Printf(DEBUG_LEVEL_DEBUG, __VA_ARGS__)
+#else
+    #define DEBUG_ERROR(...)
+    #define DEBUG_WARN(...)
+    #define DEBUG_INFO(...)
+    #define DEBUG_LOG(...)
+#endif
+
+/* Private user code ---------------------------------------------------------*/
+
+/**
+  * @brief  The application entry point.
+  */
+int main(void)
+{
+    /* Reset of all peripherals */
+    HAL_Init();
+
+    /* Configure the system clock */
+    SystemClock_Config();
+
+    /* Initialize all configured peripherals */
+    MX_GPIO_Init();
+    MX_I2C1_Init();
+    MX_USART2_UART_Init();
+    MX_USB_DEVICE_Init();
+
+    /* Initialize hardware components */
+    
+    // USB CDC 디버깅 초기화
+    Debug_Init();
+    
+    // LED 초기화
+    SetLED(false);
+    DEBUG_INFO("LED initialized (PB1)\r\n");
+    
+    // BME280 초기화
+    HAL_Delay(100);
+    if (!BME280_Init(&hi2c1)) {
+        DEBUG_ERROR("BME280 initialization failed!\r\n");
+    } else {
+        DEBUG_INFO("BME280 initialized successfully\r\n");
+    }
+    
+    // OLED 초기화
+    HAL_Delay(100);
+    if (SSD1306_Init(&hi2c1) == SSD1306_OK) {
+        DisplayInitScreen();
+        DEBUG_INFO("OLED initialized successfully\r\n");
+    } else {
+        DEBUG_ERROR("OLED initialization failed!\r\n");
+    }
+    
+    // ESP01 초기화
+    HAL_Delay(500);
+    if (!ESP01_Init()) {
+        DEBUG_ERROR("ESP01 initialization failed!\r\n");
+    } else {
+        DEBUG_INFO("ESP01 initialized successfully\r\n");
+    }
+    
+    // 초기 센서 읽기
+    UpdateSensors();
+    DEBUG_INFO("System initialization completed\r\n");
+
+    /* Infinite loop */
+    uint32_t loopCount = 0;
+    while (1)
+    {
+        uint32_t currentTick = GetTick();
+        loopCount++;
+        
+        // 센서 데이터 업데이트 (1초마다)
+        if (currentTick - lastSensorUpdate >= SENSOR_UPDATE_INTERVAL) {
+            UpdateSensors();
+            lastSensorUpdate = currentTick;
+        }
+        
+        // 디스플레이 업데이트 (2초마다)
+        if (currentTick - lastDisplayUpdate >= DISPLAY_UPDATE_INTERVAL) {
+            UpdateDisplay();
+            lastDisplayUpdate = currentTick;
+        }
+        
+        // WiFi 상태 확인 (10초마다)
+        if (currentTick - lastWiFiCheck >= WIFI_CHECK_INTERVAL) {
+            CheckWiFi();
+            lastWiFiCheck = currentTick;
+        }
+        
+        // 웹 요청 처리 (항상)
+        if (server_active) {
+            ProcessWebRequests();
+        }
+        
+        // 시스템 상태 출력 (30초마다)
+        if (loopCount % 3000 == 0) {
+            DEBUG_INFO("Status - Loop:%lu, Time:%lus, ESP01:%d, Sensor:%s, LED:%s\r\n",
+                      loopCount, currentTick/1000, esp01_state, 
+                      currentSensorData.valid ? "OK" : "ERR",
+                      ledState ? "ON" : "OFF");
+        }
+        
+        // 짧은 지연
+        HAL_Delay(10);
+    }
+}
+
+/**
+  * @brief  센서 데이터 업데이트
+  */
+void UpdateSensors(void)
+{
+    SensorData_t newData = {0};
+    
+    if (ReadBME280(&newData)) {
+        newData.timestamp = GetTick();
+        newData.valid = true;
+        currentSensorData = newData;
+        DEBUG_LOG("BME280: T=%.1fC, H=%.1f%%\r\n", 
+                  newData.temperature, newData.humidity);
+    } else {
+        currentSensorData.valid = false;
+        DEBUG_WARN("BME280 read failed\r\n");
+    }
+}
+
+/**
+  * @brief  디스플레이 업데이트
+  */
+void UpdateDisplay(void)
+{
+    DisplaySensorData();
+}
+
+/**
+  * @brief  WiFi 상태 확인
+  */
+void CheckWiFi(void)
+{
+    static ESP01_State_t lastState = ESP01_STATE_IDLE;
+    esp01_state = ESP01_GetState();
+    
+    switch (esp01_state) {
+        case ESP01_STATE_IDLE:
+            if (ESP01_ConnectWiFi(ESP01_SSID, ESP01_PASSWORD)) {
+                DEBUG_INFO("WiFi connection initiated\r\n");
+            }
+            break;
+            
+        case ESP01_STATE_CONNECTED:
+            if (lastState != ESP01_STATE_CONNECTED) {
+                DEBUG_INFO("WiFi connected!\r\n");
+            }
+            if (ESP01_StartServer(ESP01_SERVER_PORT)) {
+                server_active = true;
+                DEBUG_INFO("Web server started\r\n");
+            }
+            break;
+            
+        case ESP01_STATE_SERVER_READY:
+            if (lastState != ESP01_STATE_SERVER_READY) {
+                DEBUG_INFO("Server ready\r\n");
+                server_active = true;
+            }
+            break;
+            
+        case ESP01_STATE_ERROR:
+            DEBUG_WARN("ESP01 error - reconnecting\r\n");
+            server_active = false;
+            ESP01_Init();
+            break;
+    }
+    
+    lastState = esp01_state;
+}
+
+/**
+  * @brief  웹 요청 처리
+  */
+void ProcessWebRequests(void)
+{
+    ESP01_Process();
+}
+
+/**
+  * @brief  BME280 센서 읽기
+  */
+bool ReadBME280(SensorData_t *data)
+{
+    BME280_Data_t bmeData;
+    
+    if (BME280_Read(&bmeData) == BME280_OK) {
+        data->temperature = bmeData.temperature;
+        data->humidity = bmeData.humidity;
+        data->pressure = bmeData.pressure;
+        return true;
+    }
+    return false;
+}
+
+/**
+  * @brief  LED 상태 제어
+  */
+void SetLED(bool state)
+{
+    ledState = state;
+    HAL_GPIO_WritePin(GPIOB, LED_PIN, state ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+/**
+  * @brief  초기화 화면 표시
+  */
+void DisplayInitScreen(void)
+{
+    SSD1306_Clear();
+    SSD1306_GotoXY(10, 5);
+    SSD1306_Puts("STM32F411", &Font_11x18, SSD1306_COLOR_WHITE);
+    SSD1306_GotoXY(15, 25);
+    SSD1306_Puts("IoT Dashboard", &Font_7x10, SSD1306_COLOR_WHITE);
+    SSD1306_GotoXY(20, 40);
+    SSD1306_Puts("Initializing...", &Font_7x10, SSD1306_COLOR_WHITE);
+    SSD1306_UpdateScreen();
+}
+
+/**
+  * @brief  센서 데이터 표시
+  */
+void DisplaySensorData(void)
+{
+    char buffer[32];
+    
+    SSD1306_Clear();
+    
+    // WiFi 상태
+    SSD1306_GotoXY(0, 0);
+    if (esp01_state == ESP01_STATE_SERVER_READY) {
+        SSD1306_Puts("WiFi: Ready", &Font_7x10, SSD1306_COLOR_WHITE);
+    } else {
+        SSD1306_Puts("WiFi: Connecting", &Font_7x10, SSD1306_COLOR_WHITE);
+    }
+    
+    if (currentSensorData.valid) {
+        SSD1306_GotoXY(0, 15);
+        sprintf(buffer, "Temp: %.1fC", currentSensorData.temperature);
+        SSD1306_Puts(buffer, &Font_7x10, SSD1306_COLOR_WHITE);
+        
+        SSD1306_GotoXY(0, 25);
+        sprintf(buffer, "Humi: %.1f%%", currentSensorData.humidity);
+        SSD1306_Puts(buffer, &Font_7x10, SSD1306_COLOR_WHITE);
+    } else {
+        SSD1306_GotoXY(0, 15);
+        SSD1306_Puts("Sensor: Error", &Font_7x10, SSD1306_COLOR_WHITE);
+    }
+    
+    SSD1306_GotoXY(0, 45);
+    sprintf(buffer, "LED: %s", ledState ? "ON" : "OFF");
+    SSD1306_Puts(buffer, &Font_7x10, SSD1306_COLOR_WHITE);
+    
+    SSD1306_UpdateScreen();
+}
+
+/* ESP01 AT 명령어 함수들 */
+
+/**
+  * @brief  ESP01 초기화
+  */
+bool ESP01_Init(void)
+{
+    DEBUG_INFO("ESP01: Initializing...\r\n");
+    
+    // UART 수신 인터럽트 시작
+    HAL_UART_Receive_IT(&huart2, (uint8_t*)&esp01_rx_buffer[esp01_rx_index], 1);
+    
+    // ESP01 리셋
+    if (!ESP01_SendCommand("AT+RST", "ready", 10000)) {
+        DEBUG_ERROR("ESP01: Reset failed\r\n");
+        return false;
+    }
+    
+    HAL_Delay(2000);
+    
+    // AT 테스트
+    if (!ESP01_SendCommand("AT", "OK", 1000)) {
+        DEBUG_ERROR("ESP01: AT test failed\r\n");
+        return false;
+    }
+    
+    // Echo 끄기
+    ESP01_SendCommand("ATE0", "OK", 1000);
+    
+    // WiFi 모드 설정
+    if (!ESP01_SendCommand("AT+CWMODE=1", "OK", 2000)) {
+        DEBUG_ERROR("ESP01: Mode setup failed\r\n");
+        return false;
+    }
+    
+    esp01_state = ESP01_STATE_IDLE;
+    DEBUG_INFO("ESP01: Initialized\r\n");
+    return true;
+}
+
+/**
+  * @brief  WiFi 연결
+  */
+bool ESP01_ConnectWiFi(const char* ssid, const char* password)
+{
+    char cmd[128];
+    
+    DEBUG_INFO("ESP01: Connecting to %s\r\n", ssid);
+    esp01_state = ESP01_STATE_CONNECTING;
+    
+    // 기존 연결 해제
+    ESP01_SendCommand("AT+CWQAP", "OK", 2000);
+    
+    // WiFi 연결
+    snprintf(cmd, sizeof(cmd), "AT+CWJAP=\"%s\",\"%s\"", ssid, password);
+    
+    if (!ESP01_SendCommand(cmd, "OK", 20000)) {
+        DEBUG_ERROR("ESP01: Connection failed\r\n");
+        esp01_state = ESP01_STATE_ERROR;
+        return false;
+    }
+    
+    // IP 확인
+    if (ESP01_SendCommand("AT+CIFSR", "OK", 3000)) {
+        DEBUG_INFO("ESP01: Connected\r\n");
+        esp01_state = ESP01_STATE_CONNECTED;
+        return true;
+    }
+    
+    esp01_state = ESP01_STATE_ERROR;
+    return false;
+}
+
+/**
+  * @brief  TCP 서버 시작
+  */
+bool ESP01_StartServer(uint16_t port)
+{
+    char cmd[64];
+    
+    DEBUG_INFO("ESP01: Starting server on port %d\r\n", port);
+    
+    // 다중 연결 활성화
+    if (!ESP01_SendCommand("AT+CIPMUX=1", "OK", 2000)) {
+        DEBUG_ERROR("ESP01: CIPMUX failed\r\n");
+        return false;
+    }
+    
+    // 서버 시작
+    snprintf(cmd, sizeof(cmd), "AT+CIPSERVER=1,%d", port);
+    if (!ESP01_SendCommand(cmd, "OK", 3000)) {
+        DEBUG_ERROR("ESP01: Server start failed\r\n");
+        return false;
+    }
+    
+    // 타임아웃 설정
+    ESP01_SendCommand("AT+CIPSTO=180", "OK", 2000);
+    
+    esp01_state = ESP01_STATE_SERVER_READY;
+    DEBUG_INFO("ESP01: Server ready\r\n");
+    return true;
+}
+
+/**
+  * @brief  HTTP 응답 전송
+  */
+bool ESP01_SendResponse(uint8_t link_id, const char* response)
+{
+    char cmd[64];
+    uint16_t len = strlen(response);
+    
+    // 전송 준비
+    snprintf(cmd, sizeof(cmd), "AT+CIPSEND=%d,%d", link_id, len);
+    if (!ESP01_SendCommand(cmd, ">", 2000)) {
+        return false;
+    }
+    
+    // 데이터 전송
+    HAL_UART_Transmit(&huart2, (uint8_t*)response, len, 3000);
+    HAL_Delay(100);
+    
+    // 연결 종료
+    snprintf(cmd, sizeof(cmd), "AT+CIPCLOSE=%d", link_id);
+    ESP01_SendCommand(cmd, "OK", 1000);
+    
+    return true;
+}
+
+/**
+  * @brief  HTTP 요청 처리
+  */
+void ESP01_Process(void)
+{
+    if (!esp01_response_received) return;
+    
+    esp01_response_received = false;
+    
+    // +IPD 확인
+    char* ipd_pos = strstr(esp01_rx_buffer, "+IPD");
+    if (ipd_pos == NULL) {
+        ESP01_ClearBuffer();
+        return;
+    }
+    
+    // Link ID 추출
+    uint8_t link_id = 0;
+    sscanf(ipd_pos, "+IPD,%hhu", &link_id);
+    
+    DEBUG_LOG("ESP01: Request on link %d\r\n", link_id);
+    
+    // HTTP 요청 처리
+    if (strstr(esp01_rx_buffer, "GET /sensors") != NULL) {
+        // 센서 데이터 JSON
+        char response[512];
+        snprintf(response, sizeof(response),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n"
+            "{\"temperature\":%.1f,\"humidity\":%.1f}",
+            currentSensorData.temperature,
+            currentSensorData.humidity
+        );
+        ESP01_SendResponse(link_id, response);
+        DEBUG_INFO("Sent sensor data\r\n");
+        
+    } else if (strstr(esp01_rx_buffer, "GET /led/on") != NULL) {
+        SetLED(true);
+        ESP01_SendResponse(link_id, 
+            "HTTP/1.1 200 OK\r\n"
+            "Connection: close\r\n\r\n"
+            "LED ON");
+        DEBUG_INFO("LED ON\r\n");
+        
+    } else if (strstr(esp01_rx_buffer, "GET /led/off") != NULL) {
+        SetLED(false);
+        ESP01_SendResponse(link_id,
+            "HTTP/1.1 200 OK\r\n"
+            "Connection: close\r\n\r\n"
+            "LED OFF");
+        DEBUG_INFO("LED OFF\r\n");
+        
+    } else if (strstr(esp01_rx_buffer, "GET /") != NULL) {
+        // 메인 페이지
+        char response[4096];
+        snprintf(response, sizeof(response),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/html\r\n"
+            "Connection: close\r\n\r\n"
+            "%s", html_page);
+        ESP01_SendResponse(link_id, response);
+        DEBUG_INFO("Sent main page\r\n");
+    }
+    
+    ESP01_ClearBuffer();
+}
+
+/**
+  * @brief  ESP01 상태 반환
+  */
+ESP01_State_t ESP01_GetState(void)
+{
+    return esp01_state;
+}
+
+/**
+  * @brief  AT 명령어 전송
+  */
+static bool ESP01_SendCommand(const char* cmd, const char* expected, uint32_t timeout)
+{
+    ESP01_ClearBuffer();
+    
+    // 명령 전송
+    HAL_UART_Transmit(&huart2, (uint8_t*)cmd, strlen(cmd), 1000);
+    HAL_UART_Transmit(&huart2, (uint8_t*)"\r\n", 2, 1000);
+    
+    #if ESP01_DEBUG_ENABLE
+    DEBUG_LOG("AT> %s\r\n", cmd);
+    #endif
+    
+    return ESP01_WaitForResponse(expected, timeout);
+}
+
+/**
+  * @brief  응답 대기
+  */
+static bool ESP01_WaitForResponse(const char* expected, uint32_t timeout)
+{
+    uint32_t start = HAL_GetTick();
+    
+    while ((HAL_GetTick() - start) < timeout) {
+        if (esp01_response_received || esp01_rx_index > 0) {
+            if (strstr(esp01_rx_buffer, expected) != NULL) {
+                #if ESP01_DEBUG_ENABLE
+                DEBUG_LOG("AT< OK (%s)\r\n", expected);
+                #endif
+                return true;
+            }
+        }
+        HAL_Delay(10);
+    }
+    
+    #if ESP01_DEBUG_ENABLE
+    DEBUG_WARN("AT timeout: %s\r\n", expected);
+    #endif
+    return false;
+}
+
+/**
+  * @brief  버퍼 클리어
+  */
+static void ESP01_ClearBuffer(void)
+{
+    memset(esp01_rx_buffer, 0, ESP01_BUFFER_SIZE);
+    esp01_rx_index = 0;
+    esp01_response_received = false;
+}
+
+/* USB CDC 디버깅 함수들 */
+
+/**
+  * @brief  디버깅 초기화
+  */
+void Debug_Init(void)
+{
+    HAL_Delay(2000);
+    usb_cdc_ready = true;
+    
+    DEBUG_INFO("\r\n=== STM32F411 IoT Dashboard ===\r\n");
+    DEBUG_INFO("System Clock: 96 MHz\r\n");
+    DEBUG_INFO("BME280: I2C1 (PB8-SDA, PA8-SCL)\r\n");
+    DEBUG_INFO("ESP01: UART2 (PA2-TX, PA3-RX)\r\n");
+    DEBUG_INFO("LED: PB1\r\n");
+    DEBUG_INFO("USB CDC Ready\r\n");
+}
+
+/**
+  * @brief  디버그 printf
+  */
+void Debug_Printf(debug_level_t level, const char* format, ...)
+{
+    if (!usb_cdc_ready || level > DEBUG_CURRENT_LEVEL) return;
+    
+    va_list args;
+    va_start(args, format);
+    
+    uint32_t timestamp = HAL_GetTick();
+    int prefix_len = 0;
+    
+    switch (level) {
+        case DEBUG_LEVEL_ERROR:
+            prefix_len = snprintf(debug_buffer, DEBUG_BUFFER_SIZE, "[%lu] ERR: ", timestamp);
+            break;
+        case DEBUG_LEVEL_WARN:
+            prefix_len = snprintf(debug_buffer, DEBUG_BUFFER_SIZE, "[%lu] WRN: ", timestamp);
+            break;
+        case DEBUG_LEVEL_INFO:
+            prefix_len = snprintf(debug_buffer, DEBUG_BUFFER_SIZE, "[%lu] INF: ", timestamp);
+            break;
+        case DEBUG_LEVEL_DEBUG:
+            prefix_len = snprintf(debug_buffer, DEBUG_BUFFER_SIZE, "[%lu] DBG: ", timestamp);
+            break;
+    }
+    
+    int msg_len = vsnprintf(debug_buffer + prefix_len, 
+                           DEBUG_BUFFER_SIZE - prefix_len, format, args);
+    va_end(args);
+    
+    int total_len = prefix_len + msg_len;
+    if (total_len >= DEBUG_BUFFER_SIZE) {
+        total_len = DEBUG_BUFFER_SIZE - 1;
+    }
+    
+    CDC_Transmit_FS((uint8_t*)debug_buffer, total_len);
+}
+
+/**
+  * @brief  UART 수신 완료 콜백
+  */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART2) {
+        if (esp01_rx_index < ESP01_BUFFER_SIZE - 1) {
+            esp01_rx_index++;
+            HAL_UART_Receive_IT(&huart2, (uint8_t*)&esp01_rx_buffer[esp01_rx_index], 1);
+            
+            // 응답 완료 감지
+            if (esp01_rx_index > 4 && 
+                (strstr(esp01_rx_buffer, "OK\r\n") != NULL || 
+                 strstr(esp01_rx_buffer, "ERROR\r\n") != NULL ||
+                 strstr(esp01_rx_buffer, "ready") != NULL ||
+                 strstr(esp01_rx_buffer, "+IPD") != NULL)) {
+                esp01_response_received = true;
+            }
+        } else {
+            ESP01_ClearBuffer();
+            HAL_UART_Receive_IT(&huart2, (uint8_t*)&esp01_rx_buffer[0], 1);
+        }
+    }
+}
+
+/**
+  * @brief  틱 반환
+  */
+uint32_t GetTick(void)
+{
+    return HAL_GetTick();
+}
